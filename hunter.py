@@ -675,6 +675,56 @@ def find_arabic_version(base, page):
     return ""
 
 
+
+# ---------------------------------------------------------------- pricing
+# Price is set per finding: how hard the fix is and what it costs the business
+# while it stays broken. Floors from Alaa: 3,000 EGP for Egyptian companies,
+# $500 for foreign ones. A full build on his list reaches 22,000 EGP / $700, so
+# harder fixes sit well above the floor.
+PRICES = {
+    # code: (EGP, USD, what the work is)
+    "no_site":              (3000, 500, "صفحة عربي واحدة بحجز على واتساب ورقم يتداس عليه"),
+    "no_contact":           (3000, 500, "خانة تواصل شغالة: رقم، واتساب، وفورم بيوصلكم"),
+    "no_clickable_contact": (3000, 500, "تحويل الرقم لزرار بيتداس عليه وزر واتساب"),
+    "broken_mailto":        (3000, 500, "تصليح لينك الإيميل واختبار كل زرار تواصل"),
+    "email_domain_dead":    (3000, 500, "تظبيط بيانات التواصل وإيميل شغال"),
+    "broken_links":         (3000, 500, "تصليح اللينكات المكسورة في القائمة"),
+    "no_title":             (3000, 500, "عنوان الصفحة وبياناتها لجوجل"),
+    "no_viewport":          (3000, 500, "إعادة بناء الصفحة تتظبط على الموبايل"),
+    "heavy_page":           (3500, 600, "تخفيف الصفحة وتقليل الملفات الخارجية بنفس الشكل"),
+    "unreachable":          (4000, 700, "إرجاع الموقع يفتح تاني على دومين شغال"),
+    "http_error":           (4000, 700, "تصليح الصفحة الرئيسية ترجع تفتح"),
+    "no_menu":              (5000, 800, "منيو عربي وطلب على واتساب"),
+    "no_booking":           (6000, 900, "حجز كامل على واتساب: اليوم والساعة والطلب يوصلكم جاهز"),
+    "no_chat":              (9000, 1500, "وكيل واتساب بيرد على الأسئلة المتكررة ويحجز، بالعربي"),
+}
+
+
+def quote_for(company, code):
+    egp, usd, work = PRICES.get(code, (3000, 500, "تظبيط اللي اتلاقى في الصفحة"))
+    kind = company["kind"] or ""
+    if code == "no_site" and any(k in kind for k in ("عيادة", "مطعم")):
+        # a clinic or a restaurant page carries booking/menu work the shop page does not
+        egp, usd, work = 3500, 600, work + "، ومواعيد/منيو"
+    egypt = (company["website"] == "" or True) if False else True
+    # every company in this database is Egyptian; a foreign one carries its country in `area`
+    foreign = any(w in (company["area"] or "") for w in ("السعودية", "الإمارات", "الكويت", "قطر", "عمان", "البحرين"))
+    return (usd, work, "USD") if foreign else (egp, work, "EGP")
+
+
+def build_priced_message(company, primary_code, primary_text):
+    name = company["name"]
+    area = (company["area"] or "").strip()
+    where = f" في {area}" if area else ""
+    amount, work, cur = quote_for(company, primary_code)
+    price = f"{amount:,} جنيه" if cur == "EGP" else f"${amount:,}"
+    link = DEMOS if primary_code == "no_chat" else PORTFOLIO
+    _, question = FOLLOW.get(primary_code, ("", "إيه أكتر حاجة بتتكرر عليكم من العملاء؟"))
+    return (f"{name}{where} — {primary_text} "
+            f"بنحل ده بـ{price}: {work}. الشغل بيخلص في أيام، والسعر نهائي مش مبدئي. "
+            f"لو تحب تشوف شكل الحل قبل أي دفع، ابعتلي وأنا أوريك. "
+            f"سؤال واحد: {question}\n{SIGN}\n{link}")
+
 # ---------------------------------------------------------------- message
 
 OFFER = {
@@ -735,6 +785,29 @@ def build_message(company, primary_code, primary_text):
             f"سؤال واحد: {question}\n{SIGN}\n{link}")
 
 
+def build_priced_from_seed(seed, company, code):
+    """Keep the hand-written problem sentence, add the offer and the price.
+
+    The question stays the last thing before the signature, so the price line
+    goes just above it rather than after it.
+    """
+    body = (seed or "").strip()
+    lines = [l for l in body.splitlines() if l.strip() and l.strip() != SIGN
+             and not l.strip().startswith("http")]
+    body = "\n".join(lines)
+    amount, work, cur = quote_for(company, code)
+    price = f"{amount:,} جنيه" if cur == "EGP" else f"${amount:,}"
+    link = DEMOS if code == "no_chat" else PORTFOLIO
+    offer = (f"بنحل ده بـ{price}: {work}. الشغل بيخلص في أيام، والسعر نهائي مش مبدئي. "
+             f"لو تحب تشوف شكل الحل قبل أي دفع، ابعتلي وأنا أوريك. ")
+    parts = re.split(r"(?=سؤال واحد)", body, maxsplit=1)
+    if len(parts) == 2:
+        head, tail = parts
+        head = head.rstrip()
+        return f"{head}\n{offer}\n{tail.strip()}\n{SIGN}\n{link}"
+    return f"{body}\n{offer}\n{SIGN}\n{link}"
+
+
 def wa_link(phone, text):
     digits = re.sub(r"\D", "", phone or "")
     if digits.startswith("0"):
@@ -744,7 +817,7 @@ def wa_link(phone, text):
     return "https://wa.me/" + digits + "?text=" + urllib.parse.quote(text, safe="")
 
 
-def draft_messages(con, ids=None, redo=False):
+def draft_messages(con, ids=None, redo=False, priced=False):
     q = "SELECT * FROM companies WHERE status IN ('audited','drafted')"
     params = []
     if ids:
@@ -766,7 +839,7 @@ def draft_messages(con, ids=None, redo=False):
         print(f"pruned {pruned} messages with no blocking finding")
     for c in con.execute(q + " ORDER BY id", params).fetchall():
         have = con.execute("SELECT 1 FROM messages WHERE company_id=? LIMIT 1", (c["id"],)).fetchone()
-        if have and not redo:
+        if have and not redo and not priced:
             continue
         if have and redo:
             con.execute("DELETE FROM messages WHERE company_id=?", (c["id"],))
@@ -777,7 +850,13 @@ def draft_messages(con, ids=None, redo=False):
         if a["primary_code"] in ("", "no_arabic") or a["primary_code"] not in FOLLOW:
             print(f"  ! no template for {a['primary_code']} (#{c['id']}) — skipped")
             continue
-        if (c["seed_text"] or "").strip():
+        if priced:
+            if (c["seed_text"] or "").strip():
+                body = build_priced_from_seed(c["seed_text"], c, a["primary_code"])
+            else:
+                body = build_priced_message(c, a["primary_code"], a["primary_text"])
+            variant = "priced"
+        elif (c["seed_text"] or "").strip():
             body, variant = c["seed_text"].strip(), "existing"   # written by hand from a checked audit
         else:
             body, variant = build_message(c, a["primary_code"], a["primary_text"]), "finding"
@@ -866,6 +945,8 @@ footer{max-width:1180px;margin:0 auto;padding:10px 20px 50px;color:var(--muted);
 CARD_JS = """
 const KEY='madar-hunter-status-v1';
 const st=JSON.parse(localStorage.getItem(KEY)||'{}');
+const INIT=__INIT__;
+Object.keys(INIT).forEach(k=>{if(!st[k])st[k]=INIT[k];});
 function paint(id){const c=document.querySelector('[data-id="'+id+'"]');
  if(!c)return;const s=st[id]||'';
  c.classList.toggle('done',s==='sent'||s==='dead');
@@ -923,6 +1004,7 @@ def export_page(con, out_path, statuses, title):
     <button data-set="dead" onclick="setSt({r['id']},'dead')">مش مهتم</button>
   </div>
 </article>""")
+    done = {str(r["id"]): r["status"] for r in rows if r["status"] in ("sent", "replied", "dead")}
     doc = f"""<!DOCTYPE html>
 <html lang="ar" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -937,7 +1019,7 @@ def export_page(con, out_path, statuses, title):
 <footer>صفحة داخلية لمَدار. الرسائل مكتوبة من فحص الموقع، مش من نموذج ذكاء اصطناعي.
  الأرقام والبيانات من مصادر عامة. الحالة محفوظة في المتصفح ده؛ نزّل JSON وحدّث بيه قاعدة البيانات
  (<code>python3 hunter.py apply-status statuses.json</code>).</footer>
-<script>{CARD_JS}</script>
+<script>{CARD_JS.replace("__INIT__", json.dumps(done))}</script>
 </body></html>"""
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
     with open(out_path, "w", encoding="utf-8") as f:
@@ -994,7 +1076,7 @@ def cmd_audit(a):
 def cmd_draft(a):
     con = db()
     ids = [int(x) for x in a.ids.split(",")] if a.ids else None
-    made = draft_messages(con, ids, redo=a.redo)
+    made = draft_messages(con, ids, redo=a.redo, priced=a.priced)
     print(f"drafted {len(made)}")
     for i, n, code in made:
         print(f"  #{i:<3} {code:<16} {n}")
@@ -1133,6 +1215,7 @@ def main(argv=None):
     p = sub.add_parser("draft")
     p.add_argument("--ids", default="")
     p.add_argument("--redo", action="store_true")
+    p.add_argument("--priced", action="store_true", help="rewrite with the problem, the offer and the price")
     p.set_defaults(fn=cmd_draft)
 
     p = sub.add_parser("list")
